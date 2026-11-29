@@ -4,7 +4,7 @@ Llamex is a Credo plugin for Elixir projects. It checks code for problems
 that AI coding tools often cause. It reports problems but does not change
 code.
 
-Llamex includes thirteen checks. Eleven checks are active by default:
+Llamex includes fourteen checks. Twelve checks are active by default:
 
 | Check | What it reports |
 | --- | --- |
@@ -19,6 +19,7 @@ Llamex includes thirteen checks. Eleven checks are active by default:
 | `NoAshReadForCount` | Ash reads that only count records. |
 | `NoAshReadsInLoops` | Ash reads inside loops, which run one query per element. |
 | `NoAshReadForFilterValues` | Values read from Ash only to filter another Ash query. |
+| `NoAshReadForFieldList` | Ash reads whose records are only mapped to one field. |
 
 Two checks are optional:
 
@@ -558,6 +559,37 @@ The check follows the values through variables in the function. It also
 follows local functions that return the values. It finds values that come
 from `Enum.map/2`, `Enum.flat_map/2`, `Enum.uniq/1`, or `MapSet.new/2`
 after a read.
+
+### NoAshReadForFieldList
+
+Credo category: `:warning`. Priority: `:normal`.
+
+This check reports an `Ash.read!/1` call whose records go directly into
+`Enum.map/2` or `MapSet.new/2` with a function that only reads one field.
+The read makes a full record for each row, but the code only uses one
+field. It reports this code:
+
+```elixir
+GroupMembership
+|> Ash.Query.filter(group_id: group_id)
+|> Ash.read!()
+|> Enum.map(& &1.user_id)
+```
+
+Use `Ash.list!/3`. It reads only the primary key and the field:
+
+```elixir
+GroupMembership
+|> Ash.Query.filter(group_id: group_id)
+|> Ash.list!(:user_id)
+```
+
+`Ash.list!/3` keeps the filter, sort, and limit of the query. It does not
+return `nil` values. To get `nil` values, add `include_nil?: true`. To
+remove duplicate values in the database, add `uniq?: true`.
+
+The check does not report a read that uses `Ash.Query.load/2`, because
+the field can be a related record.
 
 ### NoLLMismsInComments
 

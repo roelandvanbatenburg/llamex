@@ -16,7 +16,8 @@ defmodule Llamex do
     Llamex.Check.NoAshReadForExistenceCheck,
     Llamex.Check.NoAshReadForCount,
     Llamex.Check.NoAshReadsInLoops,
-    Llamex.Check.NoAshReadForFilterValues
+    Llamex.Check.NoAshReadForFilterValues,
+    Llamex.Check.NoAshReadForFieldList
   ]
 
   @optional_checks [

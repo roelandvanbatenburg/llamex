@@ -16,7 +16,8 @@ defmodule Llamex.ChecksTest do
              Llamex.Check.NoAshReadForExistenceCheck,
              Llamex.Check.NoAshReadForCount,
              Llamex.Check.NoAshReadsInLoops,
-             Llamex.Check.NoAshReadForFilterValues
+             Llamex.Check.NoAshReadForFilterValues,
+             Llamex.Check.NoAshReadForFieldList
            ]
   end
 
@@ -64,6 +65,7 @@ defmodule Llamex.ChecksTest do
     assert {Llamex.Check.NoAshReadForCount, [skip_tests: true]} in exec.checks.enabled
     assert {Llamex.Check.NoAshReadsInLoops, [skip_tests: true]} in exec.checks.enabled
     assert {Llamex.Check.NoAshReadForFilterValues, [skip_tests: true]} in exec.checks.enabled
+    assert {Llamex.Check.NoAshReadForFieldList, [skip_tests: true]} in exec.checks.enabled
 
     refute Keyword.has_key?(exec.checks.enabled, Llamex.Check.NoLLMismsInComments)
   end
@@ -252,6 +254,12 @@ defmodule Llamex.ChecksTest do
            ids = Court |> Ash.Query.filter(event_id == ^event.id) |> Ash.read!() |> Enum.map(& &1.id)
            Match |> Ash.Query.filter(court_id in ^ids) |> Ash.read!()
          end
+       end
+       """},
+      {Llamex.Check.NoAshReadForFieldList,
+       """
+       defmodule SampleTest do
+         def helper(query), do: query |> Ash.read!() |> Enum.map(& &1.id)
        end
        """}
     ]
@@ -1815,6 +1823,85 @@ defmodule Llamex.ChecksTest do
       """
 
       assert [] = test_file_issues(Llamex.Check.NoAshReadForFilterValues, source)
+    end
+  end
+
+  describe "NoAshReadForFieldList" do
+    test "flags Ash.read!/1 piped into Enum.map/2 with a field capture" do
+      source = """
+      defmodule Sample do
+        def member_ids(group_id) do
+          GroupMembership
+          |> Ash.Query.filter(group_id: group_id)
+          |> Ash.read!()
+          |> Enum.map(& &1.user_id)
+        end
+      end
+      """
+
+      assert [issue] = issues(Llamex.Check.NoAshReadForFieldList, source)
+      assert issue.message =~ "Use Ash.list!(query, :user_id)"
+      assert issue.trigger == "Enum.map"
+    end
+
+    test "flags MapSet.new/2, fn mappers, and the wrapped form" do
+      source = """
+      defmodule Sample do
+        def a(query), do: query |> Ash.read!() |> MapSet.new(& &1.event_id)
+        def b(query), do: query |> Ash.read!() |> Enum.map(fn row -> row.court_id end)
+        def c(query), do: Enum.map(Ash.read!(query), &(&1.id))
+      end
+      """
+
+      assert ["MapSet.new", "Enum.map", "Enum.map"] =
+               Llamex.Check.NoAshReadForFieldList |> issues(source) |> Enum.map(& &1.trigger)
+    end
+
+    test "allows mappers that do more than read one field" do
+      source = """
+      defmodule Sample do
+        def a(query), do: query |> Ash.read!() |> Enum.map(&{&1.id, &1.name})
+        def b(query), do: query |> Ash.read!() |> Enum.map(fn row -> row.user.name end)
+        def c(query), do: query |> Ash.read!() |> MapSet.new(&{&1.id, &1})
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadForFieldList, source)
+    end
+
+    test "allows reads that load related data" do
+      source = """
+      defmodule Sample do
+        def users(query) do
+          query
+          |> Ash.Query.load(:user)
+          |> Ash.read!()
+          |> Enum.map(& &1.user)
+        end
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadForFieldList, source)
+    end
+
+    test "allows mapping a collection that is not an Ash read" do
+      source = """
+      defmodule Sample do
+        def ids(records), do: records |> Enum.filter(& &1.active?) |> Enum.map(& &1.id)
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadForFieldList, source)
+    end
+
+    test "skips test files by default" do
+      source = """
+      defmodule SampleTest do
+        def helper(query), do: query |> Ash.read!() |> Enum.map(& &1.id)
+      end
+      """
+
+      assert [] = test_file_issues(Llamex.Check.NoAshReadForFieldList, source)
     end
   end
 end
