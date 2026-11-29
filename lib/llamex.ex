@@ -13,7 +13,10 @@ defmodule Llamex do
     Llamex.Check.NoAuthorizeBypass,
     Llamex.Check.NoSelfInLiveViews,
     Llamex.Check.NoMultipleAssigns,
-    Llamex.Check.NoAshReadForExistenceCheck
+    Llamex.Check.NoAshReadForExistenceCheck,
+    Llamex.Check.NoAshReadForCount,
+    Llamex.Check.NoAshReadsInLoops,
+    Llamex.Check.NoAshReadForFilterValues
   ]
 
   @optional_checks [

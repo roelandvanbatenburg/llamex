@@ -4,7 +4,7 @@ Llamex is a Credo plugin for Elixir projects. It checks code for problems
 that AI coding tools often cause. It reports problems but does not change
 code.
 
-Llamex includes ten checks. Eight checks are active by default:
+Llamex includes thirteen checks. Eleven checks are active by default:
 
 | Check | What it reports |
 | --- | --- |
@@ -16,6 +16,9 @@ Llamex includes ten checks. Eight checks are active by default:
 | `NoSelfInLiveViews` | Calls to `self()` in Phoenix LiveViews. |
 | `NoMultipleAssigns` | More than three separate `assign` calls in a pipe chain. |
 | `NoAshReadForExistenceCheck` | Ash reads that only check if records exist. |
+| `NoAshReadForCount` | Ash reads that only count records. |
+| `NoAshReadsInLoops` | Ash reads inside loops, which run one query per element. |
+| `NoAshReadForFilterValues` | Values read from Ash only to filter another Ash query. |
 
 Two checks are optional:
 
@@ -452,6 +455,109 @@ Ticket
 
 For `Enum.empty?()`, use `not Ash.exists?(query)`. Remove a
 `Ash.Query.limit(1)` call that is there only for the check.
+
+### NoAshReadForCount
+
+Credo category: `:warning`. Priority: `:normal`.
+
+This check reports an `Ash.read/1` or `Ash.read!/1` call whose result
+goes directly into `length/1` or `Enum.count/1`. The read loads all the
+records, but the code only uses the number of records. It reports this
+code:
+
+```elixir
+EventOrganiser
+|> Ash.Query.filter(event_id: event.id)
+|> Ash.read!()
+|> length()
+```
+
+Use `Ash.count!/1`. The database then counts the records with one
+`count(*)` query:
+
+```elixir
+EventOrganiser
+|> Ash.Query.filter(event_id: event.id)
+|> Ash.count!()
+```
+
+### NoAshReadsInLoops
+
+Credo category: `:warning`. Priority: `:high`.
+
+This check reports an Ash read inside a loop. A read in a loop runs one
+query for each element. This is the N+1 query problem. The check reports
+these calls:
+
+- `Ash.get/2`, `Ash.read/1`, `Ash.read_one/1`, `Ash.load/2`
+- `Ash.count/1`, `Ash.exists?/1`, `Ash.aggregate/3`
+- The `!` forms of these calls
+
+The check reports a call when the call is in one of these locations:
+
+- A function that goes to an `Enum` or `Stream` iteration, for example
+  `Enum.map/2` or `Enum.each/2`
+- A function that goes to `Map.new/2` or `MapSet.new/2`
+- The `do` body of a `for` comprehension
+
+It reports this code:
+
+```elixir
+Enum.map(event_ids, fn event_id -> Ash.get!(Event, event_id) end)
+```
+
+Get all the records with one query before the loop:
+
+```elixir
+Event
+|> Ash.Query.filter(id in ^event_ids)
+|> Ash.read!()
+```
+
+To get related records, filter through a relationship with `exists/2`,
+or use `Ash.Query.load/2` on the first query.
+
+The check does not report writes, for example `Ash.update!/2`. A loop
+often writes each record on purpose. Use a bulk action to change many
+records with one query.
+
+### NoAshReadForFilterValues
+
+Credo category: `:warning`. Priority: `:normal`.
+
+This check reports values that come from an Ash read and then go into
+the filter of a second Ash query. The code sends the values from the
+database to the application and back again. It also uses two queries.
+It reports this code:
+
+```elixir
+court_ids =
+  Court
+  |> Ash.Query.filter(event_id: event.id)
+  |> Ash.read!()
+  |> Enum.map(& &1.id)
+
+Match
+|> Ash.Query.filter(court_id in ^court_ids)
+|> Ash.read!()
+```
+
+Filter through the relationship. The database then does the work with one
+query:
+
+```elixir
+Match
+|> Ash.Query.filter(court.event_id == ^event.id)
+|> Ash.read!()
+```
+
+If the condition is about related records, use `exists/2`, for example
+`not exists(challenges, status == :issued)`.
+
+The check follows the values through variables in the function. It also
+follows local functions that return the values. It finds values that come
+from `Enum.map/2`, `Enum.flat_map/2`, `Enum.uniq/1`, or `MapSet.new/2`
+after a read.
 
 ### NoLLMismsInComments
 

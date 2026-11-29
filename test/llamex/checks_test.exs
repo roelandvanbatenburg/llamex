@@ -13,7 +13,10 @@ defmodule Llamex.ChecksTest do
              Llamex.Check.NoAuthorizeBypass,
              Llamex.Check.NoSelfInLiveViews,
              Llamex.Check.NoMultipleAssigns,
-             Llamex.Check.NoAshReadForExistenceCheck
+             Llamex.Check.NoAshReadForExistenceCheck,
+             Llamex.Check.NoAshReadForCount,
+             Llamex.Check.NoAshReadsInLoops,
+             Llamex.Check.NoAshReadForFilterValues
            ]
   end
 
@@ -58,6 +61,9 @@ defmodule Llamex.ChecksTest do
     assert {Llamex.Check.NoMultipleAssigns, [skip_tests: true]} in exec.checks.enabled
 
     assert {Llamex.Check.NoAshReadForExistenceCheck, [skip_tests: true]} in exec.checks.enabled
+    assert {Llamex.Check.NoAshReadForCount, [skip_tests: true]} in exec.checks.enabled
+    assert {Llamex.Check.NoAshReadsInLoops, [skip_tests: true]} in exec.checks.enabled
+    assert {Llamex.Check.NoAshReadForFilterValues, [skip_tests: true]} in exec.checks.enabled
 
     refute Keyword.has_key?(exec.checks.enabled, Llamex.Check.NoLLMismsInComments)
   end
@@ -217,6 +223,34 @@ defmodule Llamex.ChecksTest do
            |> Ash.Query.filter(id: id)
            |> Ash.read!()
            |> Enum.any?()
+         end
+       end
+       """},
+      {Llamex.Check.NoAshReadForCount,
+       """
+       defmodule SampleTest do
+         def helper(id) do
+           Resource
+           |> Ash.Query.filter(id: id)
+           |> Ash.read!()
+           |> length()
+         end
+       end
+       """},
+      {Llamex.Check.NoAshReadsInLoops,
+       """
+       defmodule SampleTest do
+         def helper(ids) do
+           Enum.map(ids, &Ash.get!(Resource, &1))
+         end
+       end
+       """},
+      {Llamex.Check.NoAshReadForFilterValues,
+       """
+       defmodule SampleTest do
+         def helper(event) do
+           ids = Court |> Ash.Query.filter(event_id == ^event.id) |> Ash.read!() |> Enum.map(& &1.id)
+           Match |> Ash.Query.filter(court_id in ^ids) |> Ash.read!()
          end
        end
        """}
@@ -1491,6 +1525,296 @@ defmodule Llamex.ChecksTest do
       """
 
       assert [] = test_file_issues(Llamex.Check.NoAshReadForExistenceCheck, source)
+    end
+  end
+
+  describe "NoAshReadForCount" do
+    test "flags Ash.read!/1 piped into length()" do
+      source = """
+      defmodule Sample do
+        def organiser_count(event) do
+          EventOrganiser
+          |> Ash.Query.filter(event_id: event.id)
+          |> Ash.read!()
+          |> length()
+        end
+      end
+      """
+
+      assert [issue] = issues(Llamex.Check.NoAshReadForCount, source)
+      assert issue.message =~ "Use Ash.count/1"
+      assert issue.trigger == "length"
+    end
+
+    test "flags Ash.read/1 piped into Enum.count()" do
+      source = """
+      defmodule Sample do
+        def organiser_count(query) do
+          query |> Ash.read() |> Enum.count()
+        end
+      end
+      """
+
+      assert [issue] = issues(Llamex.Check.NoAshReadForCount, source)
+      assert issue.trigger == "Enum.count"
+    end
+
+    test "flags length/1 and Enum.count/1 wrapped around an Ash read" do
+      source = """
+      defmodule Sample do
+        def counts(query) do
+          {length(Ash.read!(query)), Enum.count(query |> Ash.read!())}
+        end
+      end
+      """
+
+      assert [_, _] = issues(Llamex.Check.NoAshReadForCount, source)
+    end
+
+    test "allows Ash.count!/1" do
+      source = """
+      defmodule Sample do
+        def organiser_count(query), do: Ash.count!(query)
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadForCount, source)
+    end
+
+    test "allows Enum.count/2 with a predicate" do
+      source = """
+      defmodule Sample do
+        def paid_count(query) do
+          query |> Ash.read!() |> Enum.count(& &1.paid?)
+        end
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadForCount, source)
+    end
+
+    test "allows counting a collection that is not an Ash read" do
+      source = """
+      defmodule Sample do
+        def selected_count(ids), do: ids |> Enum.uniq() |> length()
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadForCount, source)
+    end
+
+    test "skips test files by default" do
+      source = """
+      defmodule SampleTest do
+        def helper(query), do: query |> Ash.read!() |> length()
+      end
+      """
+
+      assert [] = test_file_issues(Llamex.Check.NoAshReadForCount, source)
+    end
+  end
+
+  describe "NoAshReadsInLoops" do
+    test "flags Ash.get!/2 inside an Enum.map/2 function" do
+      source = """
+      defmodule Sample do
+        def events(event_ids) do
+          Enum.map(event_ids, fn event_id -> Ash.get!(Event, event_id) end)
+        end
+      end
+      """
+
+      assert [issue] = issues(Llamex.Check.NoAshReadsInLoops, source)
+      assert issue.message =~ "Ash.get! inside Enum.map runs one query per element"
+      assert issue.trigger == "Ash.get!"
+    end
+
+    test "flags reads inside a piped iteration and inside captures" do
+      source = """
+      defmodule Sample do
+        def users(ids) do
+          ids
+          |> Enum.uniq()
+          |> Map.new(fn id -> {id, Ash.load!(Ash.get!(User, id), :name)} end)
+        end
+
+        def courts(ids), do: Enum.each(ids, &Ash.read!(Court |> Ash.Query.filter(id == ^&1)))
+      end
+      """
+
+      assert ["Ash.load!", "Ash.get!", "Ash.read!"] =
+               Llamex.Check.NoAshReadsInLoops |> issues(source) |> Enum.map(& &1.trigger)
+    end
+
+    test "flags reads nested inside other functions within the loop" do
+      source = """
+      defmodule Sample do
+        def counts(events) do
+          Enum.each(events, fn event ->
+            Repo.transact(fn -> Ash.count!(query(event)) end)
+          end)
+        end
+      end
+      """
+
+      assert [issue] = issues(Llamex.Check.NoAshReadsInLoops, source)
+      assert issue.message =~ "inside Enum.each"
+    end
+
+    test "flags reads in the body of a for comprehension, not in its generators" do
+      source = """
+      defmodule Sample do
+        def names(query) do
+          for user <- Ash.read!(query) do
+            Ash.load!(user, :name)
+          end
+        end
+      end
+      """
+
+      assert [issue] = issues(Llamex.Check.NoAshReadsInLoops, source)
+      assert issue.trigger == "Ash.load!"
+      assert issue.message =~ "inside a for comprehension"
+    end
+
+    test "allows reads outside of loops and writes inside them" do
+      source = """
+      defmodule Sample do
+        def rename(query, name) do
+          query
+          |> Ash.read!()
+          |> Enum.each(fn record ->
+            record |> Ash.Changeset.for_update(:update, %{name: name}) |> Ash.update!()
+          end)
+        end
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadsInLoops, source)
+    end
+
+    test "allows reads in functions that are not passed to an iteration" do
+      source = """
+      defmodule Sample do
+        def event(id), do: Repo.transact(fn -> {:ok, Ash.get!(Event, id)} end)
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadsInLoops, source)
+    end
+
+    test "skips test files by default" do
+      source = """
+      defmodule SampleTest do
+        def helper(ids), do: Enum.map(ids, &Ash.get!(Event, &1))
+      end
+      """
+
+      assert [] = test_file_issues(Llamex.Check.NoAshReadsInLoops, source)
+    end
+  end
+
+  describe "NoAshReadForFilterValues" do
+    test "flags ids read from Ash and pinned into a later filter" do
+      source = """
+      defmodule Sample do
+        def clear_new_flags(event) do
+          court_ids =
+            Court
+            |> Ash.Query.filter(event_id: event.id)
+            |> Ash.read!()
+            |> Enum.map(& &1.id)
+
+          Match
+          |> Ash.Query.filter(court_id in ^court_ids and new == true)
+          |> Ash.bulk_update!(:clear_new, %{})
+        end
+      end
+      """
+
+      assert [issue] = issues(Llamex.Check.NoAshReadForFilterValues, source)
+      assert issue.message =~ "court_ids is read from Ash only to filter another query"
+      assert issue.trigger == "court_ids"
+      assert issue.line_no == 10
+    end
+
+    test "flags values collected into a MapSet, assigned inside a nested block" do
+      source = """
+      defmodule Sample do
+        def scored(event_ids) do
+          if event_ids != [] do
+            ids = Match |> Ash.read!() |> MapSet.new(& &1.court_id)
+            Court |> Ash.Query.filter(id in ^MapSet.to_list(ids)) |> Ash.read!()
+          end
+        end
+      end
+      """
+
+      assert [%{trigger: "ids"}] = issues(Llamex.Check.NoAshReadForFilterValues, source)
+    end
+
+    test "follows values returned by a local helper" do
+      source = """
+      defmodule Sample do
+        def open_series(a, b) do
+          Series |> Ash.Query.filter(id in ^open_series_ids(a, b)) |> Ash.read!()
+        end
+
+        def open_series_again(a, b) do
+          ids = open_series_ids(a, b)
+          Series |> Ash.Query.filter(id in ^ids) |> Ash.read!()
+        end
+
+        defp open_series_ids(a, b) do
+          Challenge
+          |> Ash.Query.filter(challenger_id == ^a and challenged_id == ^b)
+          |> Ash.read!()
+          |> Enum.map(& &1.series_id)
+        end
+      end
+      """
+
+      assert ["open_series_ids/2", "ids"] =
+               Llamex.Check.NoAshReadForFilterValues |> issues(source) |> Enum.map(& &1.trigger)
+    end
+
+    test "allows filters on values that do not come from an Ash read" do
+      source = """
+      defmodule Sample do
+        def events(params, user) do
+          ids = Enum.map(params["ids"], &String.to_integer/1)
+          Event |> Ash.Query.filter(id in ^ids and organiser_id == ^user.id) |> Ash.read!()
+        end
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadForFilterValues, source)
+    end
+
+    test "allows values read from Ash and used for something other than a filter" do
+      source = """
+      defmodule Sample do
+        def broadcast(event_series) do
+          ids = Event |> Ash.Query.filter(event_series_id: event_series.id) |> Ash.read!() |> Enum.map(& &1.id)
+          Enum.each(ids, &Broadcasts.event_changed/1)
+        end
+      end
+      """
+
+      assert [] = issues(Llamex.Check.NoAshReadForFilterValues, source)
+    end
+
+    test "skips test files by default" do
+      source = """
+      defmodule SampleTest do
+        def helper do
+          ids = Court |> Ash.read!() |> Enum.map(& &1.id)
+          Match |> Ash.Query.filter(court_id in ^ids) |> Ash.read!()
+        end
+      end
+      """
+
+      assert [] = test_file_issues(Llamex.Check.NoAshReadForFilterValues, source)
     end
   end
 end
